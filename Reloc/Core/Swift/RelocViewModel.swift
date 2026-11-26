@@ -417,14 +417,17 @@ public final class RelocViewModel: ObservableObject {
                 return nil
             }
             let addrDict = json["address"] as? [String: Any] ?? [:]
-            let name = (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (addrDict["road"] as? String)
-                ?? (addrDict["neighbourhood"] as? String)
-                ?? (addrDict["suburb"] as? String)
-                ?? (addrDict["city"] as? String)
-                ?? (addrDict["town"] as? String)
-                ?? (addrDict["county"] as? String)
-                ?? (addrDict["state"] as? String)
+            let nameKeys = ["road", "neighbourhood", "suburb", "city", "town", "county", "state"]
+            var name: String? = json["name"] as? String
+            if name?.isEmpty != false { name = nil }
+            if name == nil {
+                for key in nameKeys {
+                    if let candidate = addrDict[key] as? String, !candidate.isEmpty {
+                        name = candidate
+                        break
+                    }
+                }
+            }
 
             let displayName = (json["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let parts = [
