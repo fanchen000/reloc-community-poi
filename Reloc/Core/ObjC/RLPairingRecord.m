@@ -1,5 +1,6 @@
 #import "RLPairingRecord.h"
 #import "RLASN1DER.h"
+#import <dlfcn.h>
 
 static NSError *RLPairError(NSString *message) {
     return [NSError errorWithDomain:RLErrorDomain
@@ -141,13 +142,20 @@ static NSError *RLPairError(NSString *message) {
         return NULL;
     }
 
-    SecIdentityRef identity = SecIdentityCreate(kCFAllocatorDefault, cert, privKey);
+    // SecIdentityCreate is used by the previously working Reloc binary but
+    // is not declared in the modern public iOS SDK. Resolve the identical
+    // runtime symbol without depending on a private SDK header or link stub.
+    typedef SecIdentityRef (*RLSecIdentityCreateFn)(CFAllocatorRef, SecCertificateRef, SecKeyRef);
+    RLSecIdentityCreateFn createIdentity = (RLSecIdentityCreateFn)dlsym(RTLD_DEFAULT, "SecIdentityCreate");
+    SecIdentityRef identity = createIdentity ? createIdentity(kCFAllocatorDefault, cert, privKey) : NULL;
     CFRelease(privKey);
     CFRelease(cert);
 
     if (!identity) {
         if (error) {
-            *error = RLPairError(@"HostPrivateKey does not match HostCertificate");
+            *error = RLPairError(createIdentity
+                ? @"HostPrivateKey does not match HostCertificate"
+                : @"SecIdentityCreate runtime symbol is unavailable");
         }
         return NULL;
     }
