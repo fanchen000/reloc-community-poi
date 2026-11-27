@@ -843,16 +843,20 @@ public final class AccessoryLocationSession {
                     case 0xFFFA: // StartLocationInformation
                         activeSentences = Set(
                             fields
-                                .filter { ($0.identifier == 1 || $0.identifier == 2) && $0.data.isEmpty }
+                                .filter { $0.identifier == 1 || $0.identifier == 2 }
                                 .map(\.identifier)
                         )
+                        if activeSentences.isEmpty {
+                            emitEvent("location_subscription_missing_sentences", details: [
+                                "requested_parameter_ids": fields.map { Int($0.identifier) },
+                            ], isError: true)
+                            continue
+                        }
                         minIntervals.removeAll()
                         var minIntervalsMsLog: [String: Int] = [:]
                         for field in fields where (field.identifier == 0x8001 || field.identifier == 0x8002) && field.data.count == 4 {
-                            let ms = field.data.withUnsafeBytes { ptr -> UInt32 in
-                                let raw = ptr.load(as: UInt32.self)
-                                return UInt32(bigEndian: raw)
-                            }
+                            // Avoid potentially unaligned UInt32 loads from Data slices.
+                            let ms = field.data.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
                             let sid = field.identifier - 0x8000
                             minIntervals[sid] = max(0.2, Double(ms) / 1000.0)
                             minIntervalsMsLog["\(sid)"] = Int(ms)
@@ -911,7 +915,8 @@ public final class AccessoryLocationSession {
                         onSnapshot(snapshot)
 
                         if snapshot.packetsAcknowledged == 1 || snapshot.packetsAcknowledged % 10 == 0 {
-                            emitEvent("location_link_acknowledged", details: [
+                            // link.send means locally written; it is not an iOS GPS ACK.
+                            emitEvent("nmea_packet_sent", details: [
                                 "count": snapshot.packetsAcknowledged,
                                 "lat": String(format: "%.6f", target.latitude),
                                 "lon": String(format: "%.6f", target.longitude),

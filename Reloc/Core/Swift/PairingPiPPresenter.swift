@@ -89,7 +89,7 @@ final class PairingPiPPresenter: NSObject, ObservableObject {
         self.deadline = Date().addingTimeInterval(180)
         self.stepIndex = 1
         self.headline = "① 关闭系统「定位服务」"
-        self.subtitle = "关闭后将自动开始 5 秒倒计时，无需手动计时"
+        self.subtitle = "关闭后将自动开始 7 秒倒计时，无需手动计时"
         self.pin = nil
         self.countdownSeconds = nil
         self.outcome = .inProgress
@@ -133,7 +133,7 @@ final class PairingPiPPresenter: NSObject, ObservableObject {
         self.mode = .locationRefresh
         self.outcome = succeeded ? .succeeded : .failed
         self.stepIndex = succeeded ? 3 : self.stepIndex
-        self.headline = headline ?? (succeeded ? "外设定位已 100% 生效" : "定位刷新已取消")
+        self.headline = headline ?? (succeeded ? "iOS 已确认外设 GPS 来源" : "定位刷新已取消")
         self.subtitle = message
         self.pin = nil
         self.countdownSeconds = nil

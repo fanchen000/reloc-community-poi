@@ -404,12 +404,14 @@ struct MapPickerView: View {
             return "外设定位已生效 ✓"
         case .injectingPendingLock:
             return viewModel.needsLocationServiceRefresh
-                ? "待刷新生效 · ACK \(viewModel.snapshot.packetsAcknowledged)"
-                : "切换定位中 · ACK \(viewModel.snapshot.packetsAcknowledged)"
+                ? "待刷新生效 · 已发送 \(viewModel.snapshot.packetsAcknowledged)"
+                : "切换定位中 · 已发送 \(viewModel.snapshot.packetsAcknowledged)"
         case .waitingSubscription:
-            return "已鉴权 · 唤醒订阅中…"
+            return viewModel.subscriptionTimedOut
+                ? "鉴权成功 · 系统未订阅 GPS"
+                : "已鉴权 · 等待系统订阅…"
         case .connecting:
-            return "建立回环连接中…"
+            return viewModel.snapshot.lastError == nil ? "建立回环连接中…" : "回环中断 · 正在重连"
         case .idle:
             if viewModel.connectionVerified { return "回环已就绪" }
             return viewModel.pairingStatus.isLoaded ? "已配对 · 可一键定位" : "未配对设备"
@@ -709,7 +711,7 @@ struct MapPickerView: View {
                 Image(systemName: "checkmark.seal.fill")
                     .foregroundStyle(RelocTheme.emerald)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("外设 GPS 已 100% 生效")
+                    Text("系统已确认外设 GPS 来源")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(RelocTheme.emerald)
                     Text("系统已确认外设来源（isProducedByAccessory = true），可直接切去任意 App")
@@ -726,7 +728,7 @@ struct MapPickerView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     Image(systemName: "bolt.circle.fill").foregroundStyle(RelocTheme.amber)
-                    Text("NMEA 已连通，但系统仍在沿用本机缓存定位。点击下方一键刷新（含悬浮 5 秒倒计时）即可 100% 强制切换。")
+                    Text("NMEA 已发送，但系统尚未报告外设定位。可按指引刷新定位服务，然后等待来源确认。")
                         .font(.caption2)
                         .foregroundStyle(.primary)
                 }
@@ -758,6 +760,56 @@ struct MapPickerView: View {
             .padding(10)
             .background(RelocTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+        case .waitingSubscription where viewModel.subscriptionTimedOut:
+            VStack(alignment: .leading, spacing: 8) {
+                Label("系统未请求外设 GPS 订阅（0xFFFA）", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(RelocTheme.amber)
+                Text("MFi 鉴权通过，但自动唤醒后仍未收到系统订阅，尚未发送目标 GPS 坐标。")
+                    .font(.caption2)
+                Text("已验证的恢复方法：设置 → 隐私与安全性 → 定位服务，关闭约 7 秒再重新打开。若设置入口停在「App」，请返回设置首页进入「隐私与安全性」。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.launchOneTapLocationRefresh()
+                    } label: {
+                        Label("打开设置并刷新", systemImage: "location.circle")
+                            .font(.caption.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(RelocTheme.amber, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(.white)
+                    }
+                    Button("重试订阅") {
+                        viewModel.retryAutoLock()
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            .padding(10)
+            .background(RelocTheme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+
+        case .connecting where viewModel.snapshot.lastError != nil:
+            VStack(alignment: .leading, spacing: 6) {
+                Label("设备回环连接中断，正在重连", systemImage: "wifi.exclamationmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(RelocTheme.crimson)
+                Text(viewModel.snapshot.lastError ?? "请检查 10.7.0.1 的本地回环 VPN。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                Button("检查设备连接") {
+                    switchToConfig()
+                }
+                .font(.caption.weight(.medium))
+            }
+            .padding(10)
+            .background(RelocTheme.crimson.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+
         default:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -772,7 +824,7 @@ struct MapPickerView: View {
                 .foregroundStyle(.secondary)
                 Spacer()
                 if viewModel.snapshot.authenticated {
-                    Button("强制刷新") {
+                    Button("定位服务刷新") {
                         RelocTheme.hapticLight()
                         viewModel.launchOneTapLocationRefresh()
                     }

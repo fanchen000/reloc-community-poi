@@ -115,6 +115,7 @@ public final class RelocViewModel: ObservableObject {
     @Published public var injectionPhase: InjectionPhase = .idle
     @Published public var isAccessoryLocationConfirmed = false
     @Published public var needsLocationServiceRefresh = false
+    @Published public private(set) var subscriptionTimedOut = false
     @Published public var isLocationRefreshGuideActive = false
     @Published public var isRestoringRealLocation = false
     @Published public var needsRestoreLocationRefresh = false
@@ -127,6 +128,9 @@ public final class RelocViewModel: ObservableObject {
     private var session: AccessoryLocationSession?
     private var jitterTimer: Timer?
     private var subscriptionPulseTask: Task<Void, Never>?
+    private var subscriptionWatchdogTask: Task<Void, Never>?
+    private var subscriptionEpoch: UInt64 = 0
+    private var sessionStartedAt: Date?
     private var lockWatchdogTask: Task<Void, Never>?
     private var refreshCountdownTask: Task<Void, Never>?
     private var locationStopDebounceTask: Task<Void, Never>?
@@ -705,6 +709,8 @@ public final class RelocViewModel: ObservableObject {
 
         isAccessoryLocationConfirmed = false
         needsLocationServiceRefresh = false
+        subscriptionTimedOut = false
+        sessionStartedAt = Date()
         isLocationRefreshGuideActive = false
         cancelRestoreRecovery()
         injectionPhase = .connecting
@@ -728,8 +734,24 @@ public final class RelocViewModel: ObservableObject {
             onSnapshot: { [weak self] snap in
                 Task { @MainActor in
                     guard let self else { return }
+                    let lostAuthentication = self.snapshot.authenticated && !snap.authenticated
+                    let becameAuthenticated = snap.isRunning && snap.authenticated && !self.snapshot.authenticated
+                    let becameSubscribed = snap.isRunning && snap.authenticated && !snap.activeSentences.isEmpty && self.snapshot.activeSentences.isEmpty
+                    let lostSubscription = snap.isRunning && snap.authenticated && snap.activeSentences.isEmpty && !self.snapshot.activeSentences.isEmpty
                     self.snapshot = snap
+                    if lostAuthentication && snap.isRunning {
+                        self.cancelTriggerTasks()
+                        self.isAccessoryLocationConfirmed = false
+                        self.session?.markCoreLocationConfirmed(false)
+                        self.subscriptionTimedOut = false
+                        self.needsLocationServiceRefresh = false
+                    }
                     self.updateInjectionPhase()
+                    // Drive state transitions from the snapshot that owns the data.
+                    // Independent callbacks can otherwise overtake their snapshot Task.
+                    if becameAuthenticated { self.handleSessionAuthenticated() }
+                    if becameSubscribed { self.handleLocationSubscribed() }
+                    if lostSubscription { self.handleLocationStoppedBySystem() }
                     if !snap.isRunning {
                         self.cancelTriggerTasks()
                         self.stopJitterTimer()
@@ -739,6 +761,8 @@ public final class RelocViewModel: ObservableObject {
                         }
                         self.isAccessoryLocationConfirmed = false
                         self.needsLocationServiceRefresh = false
+                        self.subscriptionTimedOut = false
+                        self.sessionStartedAt = nil
                         self.injectionPhase = .idle
                         if self.isLocationRefreshGuideActive {
                             self.isLocationRefreshGuideActive = false
@@ -747,21 +771,9 @@ public final class RelocViewModel: ObservableObject {
                     }
                 }
             },
-            onAuthenticated: { [weak self] in
-                Task { @MainActor in
-                    self?.handleSessionAuthenticated()
-                }
-            },
-            onLocationRequested: { [weak self] in
-                Task { @MainActor in
-                    self?.handleLocationSubscribed()
-                }
-            },
-            onLocationStopped: { [weak self] in
-                Task { @MainActor in
-                    self?.handleLocationStoppedBySystem()
-                }
-            },
+            onAuthenticated: nil,
+            onLocationRequested: nil,
+            onLocationStopped: nil,
             onSubscriptionRestarted: { [weak self] in
                 Task { @MainActor in
                     self?.keepAlive.refreshAfterLocationToggle()
@@ -784,6 +796,8 @@ public final class RelocViewModel: ObservableObject {
         keepAlive.stop()
         isAccessoryLocationConfirmed = false
         needsLocationServiceRefresh = false
+        subscriptionTimedOut = false
+        sessionStartedAt = nil
         injectionPhase = .idle
         if isLocationRefreshGuideActive {
             isLocationRefreshGuideActive = false
@@ -940,8 +954,11 @@ public final class RelocViewModel: ObservableObject {
     // MARK: - Fast-Lock Auto-Trigger & One-Tap PiP Location Refresh
 
     private func cancelTriggerTasks() {
+        subscriptionEpoch &+= 1
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
+        subscriptionWatchdogTask?.cancel()
+        subscriptionWatchdogTask = nil
         lockWatchdogTask?.cancel()
         lockWatchdogTask = nil
         refreshCountdownTask?.cancel()
@@ -952,12 +969,16 @@ public final class RelocViewModel: ObservableObject {
     }
 
     private func handleSessionAuthenticated() {
-        guard snapshot.isRunning else { return }
+        guard snapshot.isRunning, snapshot.authenticated else { return }
+        subscriptionPulseTask?.cancel()
+        subscriptionTimedOut = false
+        needsLocationServiceRefresh = false
         // Activate navigation-grade CoreLocation right AFTER iAP2 auth succeeds so `locationd`
         // immediately pairs this fresh request with our authenticated external MFi GPS accessory.
         keepAlive.activateLocationSubscription(forceRestart: true)
         coreLocation.requestAndStart()
         updateInjectionPhase()
+        scheduleSubscriptionWatchdog()
 
         // If `locationd` doesn't dispatch 0xFFFA within 1.5s, pulse CoreLocation automatically up to 3 times.
         subscriptionPulseTask?.cancel()
@@ -977,9 +998,42 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
+    private func scheduleSubscriptionWatchdog() {
+        subscriptionEpoch &+= 1
+        let epoch = subscriptionEpoch
+        subscriptionWatchdogTask?.cancel()
+        subscriptionWatchdogTask = Task { @MainActor [weak self] in
+            // Three short pulses precede the final check. Without 0xFFFA,
+            // stop claiming we are still awakening the accessory indefinitely.
+            do {
+                try await Task.sleep(nanoseconds: 12_000_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.subscriptionEpoch == epoch,
+                  self.snapshot.isRunning, self.snapshot.authenticated,
+                  self.snapshot.activeSentences.isEmpty, !self.isAccessoryLocationConfirmed,
+                  !self.isLocationRefreshGuideActive else { return }
+            self.subscriptionTimedOut = true
+            self.needsLocationServiceRefresh = true
+            self.events.append(ProtocolEvent(
+                name: "subscription_missing_0xfffa",
+                detail: "{\"event\":\"subscription_missing_0xfffa\",\"auth_ok\":true,\"requested_sentences\":0,\"elapsed_s\":12}",
+                isError: true
+            ))
+            self.updateInjectionPhase()
+        }
+    }
+
     private func handleLocationSubscribed() {
+        guard snapshot.isRunning, !snapshot.activeSentences.isEmpty else { return }
+        subscriptionEpoch &+= 1
+        subscriptionWatchdogTask?.cancel()
+        subscriptionWatchdogTask = nil
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
+        subscriptionTimedOut = false
+        needsLocationServiceRefresh = false
         locationStopDebounceTask?.cancel()
         locationStopDebounceTask = nil
         updateInjectionPhase()
@@ -1004,8 +1058,11 @@ public final class RelocViewModel: ObservableObject {
         isAccessoryLocationConfirmed = false
         session?.markCoreLocationConfirmed(false)
         updateInjectionPhase()
+        if !isLocationRefreshGuideActive {
+            scheduleSubscriptionWatchdog()
+        }
 
-        // Debounce 0xFFFC by 0.9s so transient app-switch hiccups never falsely flash "5 秒"
+        // Debounce 0xFFFC by 0.9s so transient app-switch hiccups never falsely start the countdown
         // when the user hasn't actually turned off Location Services yet.
         if isLocationRefreshGuideActive && !locationRefreshSawDisabled {
             locationStopDebounceTask?.cancel()
@@ -1090,13 +1147,20 @@ public final class RelocViewModel: ObservableObject {
         let targetCL = CLLocation(latitude: targetLocation.latitude, longitude: targetLocation.longitude)
         let reportedCL = CLLocation(latitude: telemetry.latitude, longitude: telemetry.longitude)
         let distance = targetCL.distance(from: reportedCL)
-        let confirmed = (telemetry.isProducedByAccessory == true) && distance < 500.0
+        // Discard cached accessory fixes from an earlier session.
+        let age = Date().timeIntervalSince(telemetry.timestamp)
+        let afterStart = sessionStartedAt.map {
+            telemetry.timestamp >= $0.addingTimeInterval(-1.0)
+        } ?? false
+        let confirmed = (telemetry.isProducedByAccessory == true)
+            && (-2.0...8.0).contains(age) && afterStart && distance < 500.0
 
         if confirmed != isAccessoryLocationConfirmed {
             isAccessoryLocationConfirmed = confirmed
             session?.markCoreLocationConfirmed(confirmed)
             if confirmed {
                 needsLocationServiceRefresh = false
+                subscriptionTimedOut = false
                 lockWatchdogTask?.cancel()
                 lockWatchdogTask = nil
                 RelocTheme.hapticSuccess()
@@ -1134,12 +1198,11 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
-    /// Launches a floating PiP countdown guide and jumps straight to iOS Location Services Settings
-    /// for a guaranteed 100% cache flush when `locationd` clings to a stale internal GNSS/Wi-Fi fix.
+    /// Launches a guided Location Services refresh if iOS has not requested external GPS.
     public func launchOneTapLocationRefresh() {
         guard snapshot.isRunning else { return }
         // Cancel background pulse/watchdog tasks immediately so they never stop CLLocationManager
-        // and falsely trigger a 0xFFFC "5 秒" flash before the user touches Location Services.
+        // and falsely trigger a countdown before the user touches Location Services.
         cancelTriggerTasks()
         isLocationRefreshGuideActive = true
         locationRefreshSawDisabled = false
@@ -1157,6 +1220,11 @@ public final class RelocViewModel: ObservableObject {
     public func retryAutoLock() {
         guard snapshot.isRunning else { return }
         needsLocationServiceRefresh = false
+        subscriptionTimedOut = false
+        if snapshot.authenticated && snapshot.activeSentences.isEmpty {
+            handleSessionAuthenticated()
+            return
+        }
         session?.triggerFastBurst(seconds: 15.0)
         keepAlive.pulseLocationSubscription()
         coreLocation.pulseForAccessoryLock()
@@ -1166,7 +1234,7 @@ public final class RelocViewModel: ObservableObject {
     private func startLocationRefreshCountdown() {
         refreshCountdownTask?.cancel()
         refreshCountdownTask = Task { @MainActor [weak self] in
-            for remaining in stride(from: 5, through: 1, by: -1) {
+            for remaining in stride(from: 7, through: 1, by: -1) {
                 guard !Task.isCancelled, let self, self.isLocationRefreshGuideActive else { return }
                 PairingPiPPresenter.shared.updateLocationRefresh(
                     step: 2,
@@ -1181,7 +1249,7 @@ public final class RelocViewModel: ObservableObject {
             PairingPiPPresenter.shared.updateLocationRefresh(
                 step: 3,
                 headline: "③ 请重新打开「定位服务」",
-                subtitle: "打开开关后 Reloc 将自动 100% 锁定外设 GPS",
+                subtitle: "打开开关后等待 iOS 确认外设 GPS 来源",
                 countdown: 0
             )
         }
@@ -1189,8 +1257,9 @@ public final class RelocViewModel: ObservableObject {
 
     public func openLocationServicesSettings() {
         let candidates = [
-            "App-Prefs:Privacy&path=LOCATION",
+            "settings-navigation://com.apple.Settings.PrivacyAndSecurity/LOCATION",
             "prefs:root=Privacy&path=LOCATION",
+            "App-Prefs:Privacy&path=LOCATION",
             UIApplication.openSettingsURLString,
         ]
         openFirstSupportedURL(candidates)
