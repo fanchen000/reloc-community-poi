@@ -149,6 +149,35 @@ struct ConfigurationView: View {
                     }
                     .disabled(!viewModel.pairingStatus.isLoaded || viewModel.isVerifyingConnection || pairing.isRunning || viewModel.snapshot.isRunning)
 
+                    if viewModel.connectionCheckFailed && !viewModel.snapshot.isRunning {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("回环连接失败", systemImage: "network.slash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(RelocTheme.amber)
+                            Text("在 5G 或切换代理后，系统可能断开本地 VPN，或者 Remote Pairing 端口已变化。先启用 LocalDevVPN，再返回 Reloc；返回后会自动重新验证。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                RelocTheme.hapticMedium()
+                                viewModel.openLocalDevVPN()
+                            } label: {
+                                Label("启用 LocalDevVPN 回环", systemImage: "network")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+
+                    HStack {
+                        Text("备用配对端口")
+                        Spacer()
+                        TextField("49152", value: $viewModel.remotePort, format: .number)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 90)
+                            .font(.footnote.monospacedDigit())
+                    }
+                    .disabled(viewModel.snapshot.isRunning || viewModel.isVerifyingConnection)
+
                     if !viewModel.deviceUDID.isEmpty {
                         LabeledContent("设备 UDID") {
                             Text(viewModel.deviceUDID)
@@ -160,7 +189,7 @@ struct ConfigurationView: View {
                 } header: {
                     stepSectionHeader(number: "03", title: "连接验证")
                 } footer: {
-                    Text("自动发现 Remote Pairing 服务并用配对记录验证广播身份，最终通过设备服务确认连接可用。")
+                    Text("优先发现实时 Remote Pairing 端口；找不到广播时使用备用端口。网络切换后重新验证，避免继续使用上一网络的旧端口。")
                 }
 
                 Section("定位选项") {

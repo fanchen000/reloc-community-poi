@@ -52,8 +52,8 @@ jobs:
           assert (app/'Reloc').is_file(), 'MISSING_EXECUTABLE'
           info = plistlib.loads((app/'Info.plist').read_bytes())
           assert info.get('CFBundleIdentifier') == 'dev.reloc.ios', 'BUNDLE_ID_CHANGED'
-          assert info.get('CFBundleShortVersionString') == '1.0.3', 'VERSION_CHANGED'
-          assert info.get('CFBundleVersion') == '4', 'BUILD_CHANGED'
+          assert info.get('CFBundleShortVersionString') == '1.0.4', 'VERSION_CHANGED'
+          assert info.get('CFBundleVersion') == '5', 'BUILD_CHANGED'
           assert not list(app.rglob('identity.pk8')), 'PRIVATE_KEY_MUST_NOT_BE_IN_CI'
           assert not list(app.rglob('certificate.p7b')), 'CERT_MUST_NOT_BE_IN_CI'
           print('UNSIGNED_POI_BUILD_VERIFIED')

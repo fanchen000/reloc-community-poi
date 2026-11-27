@@ -414,6 +414,17 @@ public final class AccessoryLocationSession {
             if let overallDeadline, CFAbsoluteTimeGetCurrent() >= overallDeadline {
                 break
             }
+            // A vanished local VPN or remote pairing port should end in a
+            // recoverable UI error, not an endless hidden reconnect loop.
+            if reconnectAttempt >= 6 {
+                snapshot.lastError = "连续 6 次连接失败。请启用 LocalDevVPN、检查 10.7.0.1 和当前配对端口，再重新开始。"
+                emitEvent("local_loopback_unavailable", details: [
+                    "attempts": reconnectAttempt,
+                    "host": configuration.host,
+                    "last_port": Int(currentPort),
+                ], isError: true)
+                break
+            }
 
             if reconnectAttempt > 0 {
                 if let freshPort = discoverRemotePortSync(recordData: recordData) {
@@ -945,7 +956,7 @@ public final class AccessoryLocationSession {
             emitEvent("finished", details: [
                 "identified": snapshot.identified,
                 "authenticated": snapshot.authenticated,
-                "location_packets_acknowledged": snapshot.packetsAcknowledged,
+                "location_packets_sent": snapshot.packetsAcknowledged,
             ])
             if !keepRunningOnExit {
                 snapshot.isRunning = false

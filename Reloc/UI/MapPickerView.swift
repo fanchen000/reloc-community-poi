@@ -605,6 +605,15 @@ struct MapPickerView: View {
                 .background(RelocTheme.crimson.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if viewModel.snapshot.isRunning {
                 liveTriggerStatusBanner
+            } else if viewModel.isVerifyingConnection {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在验证回环与实时配对端口，验证通过后自动开始定位…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 11))
             } else if viewModel.isRestoringRealLocation {
                 restoreLocationStatusBanner
             } else if viewModel.realLocationRestoredNotice {
@@ -617,6 +626,23 @@ struct MapPickerView: View {
                 }
                 .padding(10)
                 .background(RelocTheme.emerald.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if viewModel.connectionCheckFailed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("设备回环不可用，尚未开始定位", systemImage: "wifi.exclamationmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RelocTheme.crimson)
+                    Text(viewModel.deviceConnectionStatus)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    HStack {
+                        Button("启动 LocalDevVPN") { viewModel.openLocalDevVPN() }
+                        Button("设备连接检查") { switchToConfig() }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .padding(10)
+                .background(RelocTheme.crimson.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             } else if let err = viewModel.snapshot.lastError {
                 Text("上次错误：\(err)")
                     .font(.caption)
@@ -732,6 +758,12 @@ struct MapPickerView: View {
                         .font(.caption2)
                         .foregroundStyle(.primary)
                 }
+                if let distance = liveFixDistanceMeters, distance > 500 {
+                    Text(String(format: "实测位置距离目标 %.1f 公里；系统尚未采用目标 GPS。已发送 %d 包只说明传输成功。",
+                                distance / 1_000, viewModel.snapshot.packetsAcknowledged))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(RelocTheme.crimson)
+                }
                 HStack(spacing: 8) {
                     Button {
                         RelocTheme.hapticMedium()
@@ -806,6 +838,10 @@ struct MapPickerView: View {
                     switchToConfig()
                 }
                 .font(.caption.weight(.medium))
+                Button("启用 LocalDevVPN") {
+                    viewModel.openLocalDevVPN()
+                }
+                .font(.caption.weight(.semibold))
             }
             .padding(10)
             .background(RelocTheme.crimson.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
@@ -838,6 +874,16 @@ struct MapPickerView: View {
             .padding(9)
             .background(RelocTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
+    }
+
+    private var liveFixDistanceMeters: CLLocationDistance? {
+        guard coreLocation.isMonitoring, let sample = coreLocation.latest,
+              (-2.0...10.0).contains(Date().timeIntervalSince(sample.timestamp))
+        else { return nil }
+        let target = CLLocation(latitude: viewModel.targetLocation.latitude,
+                                longitude: viewModel.targetLocation.longitude)
+        let reported = CLLocation(latitude: sample.latitude, longitude: sample.longitude)
+        return target.distance(from: reported)
     }
 
     // MARK: - Search Action

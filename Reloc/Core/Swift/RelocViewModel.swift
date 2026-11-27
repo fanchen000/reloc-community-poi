@@ -131,6 +131,10 @@ public final class RelocViewModel: ObservableObject {
     private var subscriptionWatchdogTask: Task<Void, Never>?
     private var subscriptionEpoch: UInt64 = 0
     private var sessionStartedAt: Date?
+    private var firstNMEASentAt: Date?
+    private var sessionHealthTask: Task<Void, Never>?
+    private var verifiedAt: Date?
+    private var pendingStartMode: SessionMode?
     private var lockWatchdogTask: Task<Void, Never>?
     private var refreshCountdownTask: Task<Void, Never>?
     private var locationStopDebounceTask: Task<Void, Never>?
@@ -523,9 +527,7 @@ public final class RelocViewModel: ObservableObject {
 
     public func resumeInterruptedSession() {
         guard let record = interruptedSession else { return }
-        interruptedSession = nil
-        store.saveInterruptedSession(nil)
-
+        // Keep the saved recovery record if the network preflight fails.
         targetLocation = TargetLocation(latitude: record.latitude, longitude: record.longitude, altitude: record.altitude)
         selectedPlaceName = record.placeName
         pendingLocation = nil
@@ -562,9 +564,21 @@ public final class RelocViewModel: ObservableObject {
         !isUnsupportedIPad && savedPairing != nil && mfiSigner != nil && !snapshot.isRunning
     }
 
+    public func openLocalDevVPN() {
+        guard let url = URL(string: "localdevvpn://enable") else { return }
+        UIApplication.shared.open(url, options: [:]) { [weak self] succeeded in
+            Task { @MainActor in
+                if !succeeded {
+                    self?.alertMessage = "无法打开 LocalDevVPN。请先确认已安装并授予 VPN 权限。"
+                }
+            }
+        }
+    }
+
     public func invalidateDeviceConnection() {
         connectionVerified = false
         discoveredDevicePort = nil
+        verifiedAt = nil
         connectionCheckFailed = false
         deviceConnectionStatus = pairingStatus.isLoaded ? "配对记录已保存，等待连接验证" : "请先配对这台 iPhone"
     }
@@ -648,21 +662,30 @@ public final class RelocViewModel: ObservableObject {
                 }
                 self.discoveredDevicePort = result.port
                 self.connectionVerified = true
+                self.verifiedAt = Date()
                 self.deviceConnectionStatus = "设备身份与回环连接已验证"
                 self.events.append(ProtocolEvent(
                     name: "connection_verified",
                     detail: "{\"event\":\"connection_verified\",\"port\":\(result.port),\"service\":\"\(result.carkitService ?? "lockdown")\"}"
                 ))
+                if let mode = self.pendingStartMode {
+                    self.pendingStartMode = nil
+                    self.isVerifyingConnection = false
+                    self.start(mode: mode)
+                }
             } catch {
                 self.connectionVerified = false
                 self.connectionCheckFailed = true
+                self.verifiedAt = nil
                 self.deviceConnectionStatus = error.localizedDescription
                 self.events.append(ProtocolEvent(
                     name: "connection_check_failed",
                     detail: "{\"event\":\"connection_check_failed\",\"detail\":\"\(error.localizedDescription)\"}",
                     isError: true
                 ))
-                if !silent {
+                let wasStartRequested = self.pendingStartMode != nil
+                self.pendingStartMode = nil
+                if !silent || wasStartRequested {
                     self.alertMessage = error.localizedDescription
                 }
             }
@@ -685,12 +708,21 @@ public final class RelocViewModel: ObservableObject {
             alertMessage = "内置配件认证组件不可用，请重新安装应用。"
             return
         }
+        // A successful port check from an earlier Wi-Fi/VPN configuration is
+        // not proof that 10.7.0.1 still routes correctly on mobile data.
+        let recentCheck = verifiedAt.map { Date().timeIntervalSince($0) < 20 } ?? false
+        if isVerifyingConnection || !connectionVerified || !recentCheck {
+            pendingStartMode = mode
+            if !isVerifyingConnection { testConnection(silent: true) }
+            return
+        }
 
         if let pending = pendingLocation {
             targetLocation = pending
             pendingLocation = nil
         }
 
+        interruptedSession = nil
         recordRecent(name: selectedPlaceName, subtitle: selectedPlaceAddress, location: targetLocation)
         persistRecoveryRecord()
         if microJitterEnabled {
@@ -711,10 +743,13 @@ public final class RelocViewModel: ObservableObject {
         needsLocationServiceRefresh = false
         subscriptionTimedOut = false
         sessionStartedAt = Date()
+        firstNMEASentAt = nil
         isLocationRefreshGuideActive = false
         cancelRestoreRecovery()
         injectionPhase = .connecting
         cancelTriggerTasks()
+        sessionHealthTask?.cancel()
+        startSessionHealthMonitor()
 
         // Start audio keep-alive ONLY before iAP2 auth completes so we don't wake internal GPS early
         // and poison `locationd`'s fusion cache with a fresh real location.
@@ -745,6 +780,12 @@ public final class RelocViewModel: ObservableObject {
                         self.session?.markCoreLocationConfirmed(false)
                         self.subscriptionTimedOut = false
                         self.needsLocationServiceRefresh = false
+                        self.firstNMEASentAt = nil
+                    }
+                    if snap.isRunning && snap.authenticated &&
+                       !snap.activeSentences.isEmpty && snap.packetsAcknowledged > 0 &&
+                       self.firstNMEASentAt == nil {
+                        self.firstNMEASentAt = Date()
                     }
                     self.updateInjectionPhase()
                     // Drive state transitions from the snapshot that owns the data.
@@ -753,6 +794,8 @@ public final class RelocViewModel: ObservableObject {
                     if becameSubscribed { self.handleLocationSubscribed() }
                     if lostSubscription { self.handleLocationStoppedBySystem() }
                     if !snap.isRunning {
+                        self.sessionHealthTask?.cancel()
+                        self.sessionHealthTask = nil
                         self.cancelTriggerTasks()
                         self.stopJitterTimer()
                         self.keepAlive.stop()
@@ -763,6 +806,13 @@ public final class RelocViewModel: ObservableObject {
                         self.needsLocationServiceRefresh = false
                         self.subscriptionTimedOut = false
                         self.sessionStartedAt = nil
+                        self.firstNMEASentAt = nil
+                        if snap.lastError != nil {
+                            self.connectionVerified = false
+                            self.verifiedAt = nil
+                            self.connectionCheckFailed = true
+                            self.deviceConnectionStatus = snap.lastError ?? "回环连接失效"
+                        }
                         self.injectionPhase = .idle
                         if self.isLocationRefreshGuideActive {
                             self.isLocationRefreshGuideActive = false
@@ -790,6 +840,9 @@ public final class RelocViewModel: ObservableObject {
     }
 
     public func stopAndRestore() {
+        pendingStartMode = nil
+        sessionHealthTask?.cancel()
+        sessionHealthTask = nil
         cancelTriggerTasks()
         stopJitterTimer()
         session?.stop()
@@ -798,6 +851,7 @@ public final class RelocViewModel: ObservableObject {
         needsLocationServiceRefresh = false
         subscriptionTimedOut = false
         sessionStartedAt = nil
+        firstNMEASentAt = nil
         injectionPhase = .idle
         if isLocationRefreshGuideActive {
             isLocationRefreshGuideActive = false
@@ -1033,7 +1087,8 @@ public final class RelocViewModel: ObservableObject {
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
         subscriptionTimedOut = false
-        needsLocationServiceRefresh = false
+        // This is only a subscription request, not an accepted GPS fix.
+        // A previously diagnosed failed fix stays visible until confirmation.
         locationStopDebounceTask?.cancel()
         locationStopDebounceTask = nil
         updateInjectionPhase()
@@ -1081,7 +1136,7 @@ public final class RelocViewModel: ObservableObject {
     }
 
     private func scheduleLockWatchdog() {
-        lockWatchdogTask?.cancel()
+        guard lockWatchdogTask == nil else { return }
         lockWatchdogTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_500_000_000)
             guard !Task.isCancelled, let self, self.snapshot.isRunning else { return }
@@ -1099,6 +1154,57 @@ public final class RelocViewModel: ObservableObject {
             guard !Task.isCancelled, self.snapshot.isRunning else { return }
             if !self.isAccessoryLocationConfirmed {
                 self.needsLocationServiceRefresh = true
+            }
+            self.lockWatchdogTask = nil
+        }
+    }
+
+    private func startSessionHealthMonitor() {
+        sessionHealthTask?.cancel()
+        sessionHealthTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 4_000_000_000)
+                } catch {
+                    break
+                }
+                guard let self, self.snapshot.isRunning else { break }
+                // The diagnostics page used to let monitoring be disabled while
+                // NMEA continued, leaving the displayed source flag frozen.
+                if self.snapshot.authenticated && !self.coreLocation.isMonitoring {
+                    self.coreLocation.requestAndStart()
+                    self.events.append(ProtocolEvent(
+                        name: "core_location_monitor_restarted",
+                        detail: "{\"event\":\"core_location_monitor_restarted\"}"
+                    ))
+                }
+                if self.isAccessoryLocationConfirmed,
+                   let sample = self.coreLocation.latest,
+                   Date().timeIntervalSince(sample.timestamp) > 15 {
+                    self.isAccessoryLocationConfirmed = false
+                    self.session?.markCoreLocationConfirmed(false)
+                    self.needsLocationServiceRefresh = true
+                    self.events.append(ProtocolEvent(
+                        name: "accessory_fix_stale",
+                        detail: "{\"event\":\"accessory_fix_stale\",\"max_age_s\":15}",
+                        isError: true
+                    ))
+                    self.updateInjectionPhase()
+                }
+                if let since = self.firstNMEASentAt,
+                   Date().timeIntervalSince(since) >= 15,
+                   self.snapshot.authenticated && !self.snapshot.activeSentences.isEmpty,
+                   !self.isAccessoryLocationConfirmed,
+                   !self.needsLocationServiceRefresh,
+                   !self.isLocationRefreshGuideActive {
+                    self.needsLocationServiceRefresh = true
+                    self.events.append(ProtocolEvent(
+                        name: "accessory_fix_not_accepted",
+                        detail: "{\"event\":\"accessory_fix_not_accepted\",\"reason\":\"nmea_sent_without_corelocation_confirmation\",\"waited_s\":15}",
+                        isError: true
+                    ))
+                    self.updateInjectionPhase()
+                }
             }
         }
     }
@@ -1156,6 +1262,7 @@ public final class RelocViewModel: ObservableObject {
             && (-2.0...8.0).contains(age) && afterStart && distance < 500.0
 
         if confirmed != isAccessoryLocationConfirmed {
+            let lostConfirmedSource = isAccessoryLocationConfirmed && !confirmed
             isAccessoryLocationConfirmed = confirmed
             session?.markCoreLocationConfirmed(confirmed)
             if confirmed {
@@ -1177,6 +1284,17 @@ public final class RelocViewModel: ObservableObject {
                         message: "已锁定「\(selectedPlaceName)」，可返回任意 App 使用"
                     )
                 }
+            } else if lostConfirmedSource {
+                // iOS can return to the real source after a momentary external fix.
+                // A prior green result must not suppress retries and diagnostics.
+                needsLocationServiceRefresh = true
+                events.append(ProtocolEvent(
+                    name: "accessory_location_lost",
+                    detail: String(format: "{\"event\":\"accessory_location_lost\",\"distance_m\":%.1f,\"accessory\":%@}",
+                                   distance, telemetry.isProducedByAccessory == true ? "true" : "false"),
+                    isError: true
+                ))
+                scheduleLockWatchdog()
             }
             updateInjectionPhase()
         }

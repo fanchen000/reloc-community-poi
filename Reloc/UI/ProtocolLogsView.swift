@@ -179,13 +179,18 @@ struct ProtocolLogsView: View {
                 Spacer()
                 Button {
                     RelocTheme.hapticLight()
-                    if monitor.isMonitoring {
+                    if viewModel.snapshot.isRunning {
+                        // Do not disable the sole acceptance witness during injection.
+                        monitor.requestAndStart()
+                    } else if monitor.isMonitoring {
                         monitor.stop()
                     } else {
                         monitor.requestAndStart()
                     }
                 } label: {
-                    Text(monitor.isMonitoring ? "停止" : "开始实测")
+                    Text(viewModel.snapshot.isRunning
+                         ? (monitor.isMonitoring ? "会话监测中" : "恢复监测")
+                         : (monitor.isMonitoring ? "停止" : "开始实测"))
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -195,9 +200,17 @@ struct ProtocolLogsView: View {
                         )
                         .foregroundStyle(monitor.isMonitoring ? RelocTheme.crimson : RelocTheme.accent)
                 }
+                .disabled(viewModel.snapshot.isRunning && monitor.isMonitoring)
             }
 
             if let t = monitor.latest {
+                let age = Date().timeIntervalSince(t.timestamp)
+                let fresh = monitor.isMonitoring && (-2.0...10.0).contains(age)
+                if !fresh {
+                    Label("上次采样（已过期）；请恢复实时监测再确认外设来源", systemImage: "clock.badge.exclamationmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(RelocTheme.amber)
+                }
                 HStack(spacing: 8) {
                     telemetryMetric(label: "纬度 / 经度", value: String(format: "%.5f, %.5f", t.latitude, t.longitude))
                     telemetryMetric(label: "精度 / 海拔", value: String(format: "±%.1fm · %.0fm", t.horizontalAccuracy, t.altitude))
@@ -213,7 +226,7 @@ struct ProtocolLogsView: View {
                     flagBadge(
                         title: "外设来源",
                         key: "isProducedByAccessory",
-                        value: t.isProducedByAccessory,
+                        value: fresh ? t.isProducedByAccessory : nil,
                         goodWhen: true
                     )
                 }
