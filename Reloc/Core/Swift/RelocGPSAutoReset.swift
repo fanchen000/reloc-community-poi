@@ -164,7 +164,30 @@ final class RelocGPSAutoReset: ObservableObject {
     }
 
     private func tapSwitch() async throws {
-        try await tapNamed("定位服务", kind: "Switch")
+        // The accessibility frame covers the entire Settings row; tapping its
+        // CENTER does not toggle the UISwitch on iOS 27. On the verified
+        // 402x874 device the thumb is at the right end of this frame. Resolve
+        // the frame afresh and reject unexpected UI geometry before touching it.
+        _ = try await readSwitch()
+        let element = try await runner.call("find_element", [
+            "element_id": "定位服务", "element_type": "Switch", "match": "exact"
+        ], timeout: 16)
+        guard element["exists"] as? Bool == true,
+              element["hittable"] as? Bool == true,
+              let x = element["x"] as? Double,
+              let y = element["y"] as? Double,
+              let width = element["width"] as? Double,
+              let height = element["height"] as? Double,
+              (25...55).contains(x), (135...165).contains(y),
+              (280...355).contains(width), (22...44).contains(height)
+        else { throw ResetError.switchMissing }
+        let thumbX = x + width - 32
+        let thumbY = y + height / 2
+        guard (295...355).contains(thumbX), (148...180).contains(thumbY)
+        else { throw ResetError.navigationChanged }
+        _ = try await runner.call("tap", [
+            "x": thumbX, "y": thumbY, "settle": true
+        ], timeout: 15)
     }
 
     private func navigateToLocationServices() async throws {
