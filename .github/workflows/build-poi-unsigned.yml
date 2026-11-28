@@ -1,0 +1,72 @@
+name: Reloc Community POI unsigned iOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - reloc-v105-virtual
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source, never credentials
+        uses: actions/checkout@v4
+
+      - name: Build with Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e Reloc/Resources/MFi/identity.pk8
+          test ! -e Reloc/Resources/MFi/certificate.p7b
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen generate
+          xcodebuild -version
+          mkdir -p build
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            2>&1 | tee build/xcodebuild.log
+
+      - name: Package unsigned app without MFi material
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          app = Path('build/Payload/Reloc.app')
+          assert (app/'Reloc').is_file(), 'MISSING_EXECUTABLE'
+          info = plistlib.loads((app/'Info.plist').read_bytes())
+          assert info.get('CFBundleIdentifier') == 'dev.reloc.ios', 'BUNDLE_ID_CHANGED'
+          assert info.get('CFBundleShortVersionString') == '1.0.5', 'VERSION_CHANGED'
+          assert info.get('CFBundleVersion') == '6', 'BUILD_CHANGED'
+          assert not list(app.rglob('identity.pk8')), 'PRIVATE_KEY_MUST_NOT_BE_IN_CI'
+          assert not list(app.rglob('certificate.p7b')), 'CERT_MUST_NOT_BE_IN_CI'
+          print('UNSIGNED_POI_BUILD_VERIFIED')
+          PY
+          (cd build && zip -q -r -X Reloc-POI-unsigned.ipa Payload)
+          shasum -a 256 build/Reloc-POI-unsigned.ipa > build/ipa-sha256.txt
+
+      - name: Publish unsigned build artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reloc-poi-unsigned-ios
+          path: |
+            build/Reloc-POI-unsigned.ipa
+            build/ipa-sha256.txt
+            build/xcodebuild.log
+          retention-days: 10

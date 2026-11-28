@@ -8,6 +8,9 @@ struct MapPickerView: View {
 
     @State private var searchText = ""
     @State private var searchResults: [MKMapItem] = []
+    @State private var communityResults: [CommunityPOISearch.Place] = []
+    @State private var communitySearchTask: Task<Void, Never>?
+    @State private var communitySearchGeneration = UUID()
     @State private var isSearching = false
     @State private var searchStatusMessage: String?
     @State private var activeSearch: MKLocalSearch?
@@ -27,7 +30,8 @@ struct MapPickerView: View {
     }
 
     private var hasSearchDropdown: Bool {
-        !searchResults.isEmpty
+        !communityResults.isEmpty
+            || !searchResults.isEmpty
             || !searchCompleter.suggestions.isEmpty
             || searchStatusMessage != nil
     }
@@ -505,10 +509,54 @@ struct MapPickerView: View {
         }
     }
 
+    private var communityResultsContent: some View {
+        let items = Array(communityResults.prefix(6).enumerated())
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(items, id: \.offset) { index, place in
+                Button {
+                    selectCommunityPOI(place)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "mappin.circle.fill")
+                            .foregroundStyle(RelocTheme.accent)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(place.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .label))
+                                .lineLimit(1)
+                            Text(place.address.isEmpty ? "OpenStreetMap · WGS-84" : place.address + " · OpenStreetMap")
+                                .font(.caption)
+                                .foregroundStyle(Color(uiColor: .secondaryLabel))
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if index < items.count - 1 {
+                    Rectangle()
+                        .fill(Color(uiColor: .separator).opacity(0.45))
+                        .frame(height: 0.5)
+                        .padding(.leading, 44)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var searchDropdownCard: some View {
         Group {
-            if !searchResults.isEmpty {
+            if !communityResults.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    communityResultsContent
+                    ScrollView { communityResultsContent }
+                }
+                .frame(maxHeight: 240)
+            } else if !searchResults.isEmpty {
                 ViewThatFits(in: .vertical) {
                     searchResultsContent
                     ScrollView {
@@ -1317,6 +1365,10 @@ struct MapPickerView: View {
     private func clearSearch() {
         activeSearch?.cancel()
         activeSearch = nil
+        communitySearchTask?.cancel()
+        communitySearchTask = nil
+        communitySearchGeneration = UUID()
+        communityResults = []
         isSearching = false
         searchText = ""
         searchResults = []
@@ -1326,6 +1378,10 @@ struct MapPickerView: View {
 
     private func dismissSearchOverlay() {
         isSearchFocused = false
+        communitySearchTask?.cancel()
+        communitySearchTask = nil
+        communitySearchGeneration = UUID()
+        communityResults = []
         searchStatusMessage = nil
         searchResults = []
         searchCompleter.clear()
@@ -1387,6 +1443,12 @@ struct MapPickerView: View {
 
     private func handleSearchTextChange(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        communitySearchTask?.cancel()
+        communitySearchTask = nil
+        communitySearchGeneration = UUID()
+        if !communityResults.isEmpty {
+            communityResults = []
+        }
         searchStatusMessage = nil
         if !searchResults.isEmpty {
             searchResults = []
@@ -1401,6 +1463,9 @@ struct MapPickerView: View {
     private func applyMapItemSelection(_ item: MKMapItem) {
         RelocTheme.hapticLight()
         isSearchFocused = false
+        communitySearchTask?.cancel()
+        communitySearchTask = nil
+        communityResults = []
         activeSearch?.cancel()
         activeSearch = nil
         isSearching = false
@@ -1416,6 +1481,35 @@ struct MapPickerView: View {
             viewModel.selectSearchResultCoordinate(coord, name: item.name, address: item.placemark.title)
             cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
         }
+        searchResults = []
+        searchText = ""
+    }
+
+    private func selectCommunityPOI(_ place: CommunityPOISearch.Place) {
+        RelocTheme.hapticLight()
+        communitySearchTask?.cancel()
+        communitySearchTask = nil
+        communitySearchGeneration = UUID()
+        activeSearch?.cancel()
+        activeSearch = nil
+        isSearching = false
+        isSearchFocused = false
+        searchStatusMessage = nil
+        searchCompleter.clear()
+        // Photon coordinates are WGS-84, unlike MapKit's GCJ-02 POIs.
+        if isRouteMode && !viewModel.isRouteSessionActive {
+            let point = RoutePoint(latitude: place.latitude, longitude: place.longitude,
+                                   altitude: viewModel.inspectedLocation.altitude)
+            viewModel.addRouteWaypointWGS(point, name: place.name)
+            cameraTarget = viewModel.routeMapWaypointCoordinates.last
+        } else {
+            let location = TargetLocation(latitude: place.latitude, longitude: place.longitude,
+                                          altitude: viewModel.inspectedLocation.altitude)
+            viewModel.selectWGSLocation(location, name: place.name, address: place.address,
+                                        resolveAltitude: true)
+            cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
+        }
+        communityResults = []
         searchResults = []
         searchText = ""
     }
@@ -1490,6 +1584,33 @@ struct MapPickerView: View {
             return
         }
 
+        // Explicit searches containing Han characters also query the free
+        // Photon/OSM POI index. It is independent of the current map viewport,
+        // so schools in Mainland China remain searchable while abroad.
+        communitySearchTask?.cancel()
+        communityResults = []
+        let generation = UUID()
+        communitySearchGeneration = generation
+        let hasHan = trimmed.unicodeScalars.contains { (0x3400...0x9FFF).contains($0.value) }
+        if hasHan {
+            communitySearchTask = Task { @MainActor in
+                do {
+                    var results = try await CommunityPOISearch.shared.search(trimmed, chinaFirst: true)
+                    if results.isEmpty {
+                        results = try await CommunityPOISearch.shared.search(trimmed, chinaFirst: false)
+                    }
+                    guard !Task.isCancelled, communitySearchGeneration == generation,
+                          searchText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+                    else { return }
+                    communityResults = results
+                    if !results.isEmpty {
+                        searchStatusMessage = nil
+                    }
+                } catch {
+                    // Keep Apple's search results available on network errors.
+                }
+            }
+        }
         activeSearch?.cancel()
         isSearching = true
         let req = MKLocalSearch.Request()
