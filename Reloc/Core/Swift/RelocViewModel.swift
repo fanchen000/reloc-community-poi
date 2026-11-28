@@ -157,6 +157,7 @@ public final class RelocViewModel: ObservableObject {
     private var lastAutoReconnectAt: TimeInterval = 0
     private let autoReconnectCooldownSeconds: TimeInterval = 90.0
     private var loggedReducedAccuracyForSession = false
+    private var autoResetAttemptedForSession = false
     private var restoreTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
     private var lastRestoreAuthStatus: CLAuthorizationStatus = .notDetermined
@@ -1047,6 +1048,7 @@ public final class RelocViewModel: ObservableObject {
         lastAutoReconnectAt = 0
         pendingBackgroundSnapshot = nil
         loggedReducedAccuracyForSession = false
+        autoResetAttemptedForSession = false
         cancelRestoreRecovery()
         injectionPhase = .connecting
         cancelTriggerTasks()
@@ -1224,7 +1226,20 @@ public final class RelocViewModel: ObservableObject {
 
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled, self.isRestoringRealLocation, !self.snapshot.isRunning else { return }
-            // Indoors / weak GNSS: offer 1-tap PiP Location Services flush to guarantee instant restoration.
+            // An authenticated local iCTRL runner can refresh the system
+            // Location Services switch without requiring a Shortcuts popup,
+            // settings redirect or manual toggling. The result still needs a
+            // fresh non-accessory CoreLocation fix before we report success.
+            if RelocGPSAutoReset.shared.isPaired {
+                let changed = await RelocGPSAutoReset.shared.refresh(.restore)
+                guard !Task.isCancelled, self.isRestoringRealLocation, !self.snapshot.isRunning else { return }
+                if changed {
+                    self.coreLocation.requestAndStart()
+                    self.coreLocation.pulseForAccessoryLock(requestSingleFix: true)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !Task.isCancelled, self.isRestoringRealLocation, !self.snapshot.isRunning else { return }
+                }
+            }
             self.needsRestoreLocationRefresh = true
 
             try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -1494,10 +1509,29 @@ public final class RelocViewModel: ObservableObject {
             }
 
             // Stage 3 (8.0s): if valid NMEA has been ACKed for 8s without confirmation, CLNMEAScreener
-            // is blocking the jump — surface the 1-tap Location Services refresh banner cleanly.
+            // is blocking the jump — perform an on-device authenticated
+            // Settings refresh first, rather than showing a manual guide.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, self.snapshot.isRunning else { return }
-            if !self.isAccessoryLocationConfirmed {
+            guard !self.isAccessoryLocationConfirmed else { return }
+            if RelocGPSAutoReset.shared.isPaired && !self.autoResetAttemptedForSession {
+                self.autoResetAttemptedForSession = true
+                self.events.append(ProtocolEvent(
+                    name: "system_location_auto_refresh_started",
+                    detail: "{\"event\":\"system_location_auto_refresh_started\",\"channel\":\"local_ictrl\"}"
+                ))
+                let changed = await RelocGPSAutoReset.shared.refresh(.injection)
+                guard !Task.isCancelled, self.snapshot.isRunning else { return }
+                if changed {
+                    self.keepAlive.refreshAfterLocationToggle()
+                    self.handleSessionAuthenticated(forceRestartLocation: false)
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    guard !Task.isCancelled, self.snapshot.isRunning else { return }
+                }
+                if !self.isAccessoryLocationConfirmed {
+                    self.needsLocationServiceRefresh = true
+                }
+            } else {
                 self.needsLocationServiceRefresh = true
             }
         }

@@ -3,8 +3,6 @@ import CoreLocation
 import Foundation
 import UIKit
 
-private let systemLocationServicesPrefsURL = URL(string: "prefs:root=Privacy&path=LOCATION")!
-
 // MARK: - Shortcut Errors
 
 public enum RelocIntentError: Swift.Error, CustomLocalizedStringResourceConvertible {
@@ -105,7 +103,7 @@ public struct StartFavoriteLocationIntent: AppIntent {
     @Parameter(title: "intent.param.favorite", requestValueDialog: IntentDialog("intent.prompt.choose_favorite"))
     public var place: FavoritePlaceEntity
 
-    @Parameter(title: "intent.param.auto_jump_settings", default: true)
+    @Parameter(title: "intent.param.auto_jump_settings", default: false)
     public var autoJumpToLocationServices: Bool
 
     public static var parameterSummary: some ParameterSummary {
@@ -118,11 +116,11 @@ public struct StartFavoriteLocationIntent: AppIntent {
 
     public init(place: FavoritePlaceEntity) {
         self.place = place
-        self.autoJumpToLocationServices = true
+        self.autoJumpToLocationServices = false
     }
 
     @MainActor
-    public func perform() async throws -> some IntentResult & ReturnsValue<URL> & OpensIntent {
+    public func perform() async throws -> some IntentResult {
         let vm = RelocViewModel.shared
         guard vm.isMFiSignerReady else {
             throw RelocIntentError.mfiUnavailable
@@ -144,33 +142,9 @@ public struct StartFavoriteLocationIntent: AppIntent {
             throw RelocIntentError.sessionFailed(err)
         }
 
-        // Wait until Reloc's foreground window is active so the 7s PiP refresh overlay attaches cleanly.
-        let activeDeadline = Date().addingTimeInterval(1.5)
-        while UIApplication.shared.applicationState != .active && Date() < activeDeadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
-        if autoJumpToLocationServices {
-            if #available(iOS 18.2, *) {
-                // Attach 7s PiP overlay first, then hand off `prefs:root=Privacy&path=LOCATION`
-                // to Shortcuts' system OpenURLIntent so iOS lands directly on Location Services
-                // instead of falling back to Reloc's own App Settings page.
-                vm.launchOneTapLocationRefresh(skipAutoSettingsJump: true)
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                return .result(
-                    value: systemLocationServicesPrefsURL,
-                    opensIntent: OpenURLIntent(systemLocationServicesPrefsURL)
-                )
-            }
-            vm.launchOneTapLocationRefresh(skipAutoSettingsJump: false)
-        } else {
-            // Prepare the PiP countdown & background bridge when the user chains Shortcuts' own
-            // "Open URL" action with the returned `prefs:root=Privacy&path=LOCATION`.
-            vm.launchOneTapLocationRefresh(skipAutoSettingsJump: true)
-            try? await Task.sleep(nanoseconds: 450_000_000)
-        }
-
-        return .result(value: systemLocationServicesPrefsURL)
+        // The CoreLocation watchdog performs a scoped local refresh when necessary.
+        // Legacy auto-jump parameters are ignored so no settings popup appears.
+        return .result()
     }
 }
 
@@ -181,7 +155,7 @@ public struct StopLocationIntent: AppIntent {
     public static var description = IntentDescription("intent.stop.desc")
     public static var openAppWhenRun: Bool = true
 
-    @Parameter(title: "intent.param.auto_jump_settings", default: true)
+    @Parameter(title: "intent.param.auto_jump_settings", default: false)
     public var autoJumpToLocationServices: Bool
 
     public static var parameterSummary: some ParameterSummary {
@@ -193,34 +167,40 @@ public struct StopLocationIntent: AppIntent {
     public init() {}
 
     @MainActor
-    public func perform() async throws -> some IntentResult & ReturnsValue<URL> & OpensIntent {
+    public func perform() async throws -> some IntentResult {
         let vm = RelocViewModel.shared
         if vm.snapshot.isRunning {
             vm.stopAndRestore()
         }
 
-        // Wait until Reloc's foreground window is active so the 7s restore PiP overlay attaches cleanly.
-        let activeDeadline = Date().addingTimeInterval(1.5)
-        while UIApplication.shared.applicationState != .active && Date() < activeDeadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
+        // The CoreLocation watchdog performs a scoped local refresh when necessary.
+        // Legacy auto-jump parameters are ignored so no settings popup appears.
+        return .result()
+    }
+}
 
-        if autoJumpToLocationServices {
-            if #available(iOS 18.2, *) {
-                vm.launchOneTapRestoreRefresh(skipAutoSettingsJump: true)
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                return .result(
-                    value: systemLocationServicesPrefsURL,
-                    opensIntent: OpenURLIntent(systemLocationServicesPrefsURL)
-                )
-            }
-            vm.launchOneTapRestoreRefresh(skipAutoSettingsJump: false)
-        } else {
-            vm.launchOneTapRestoreRefresh(skipAutoSettingsJump: true)
-            try? await Task.sleep(nanoseconds: 450_000_000)
-        }
+// One-tap action without a favorite selection dialog.
+public struct StartCurrentLocationIntent: AppIntent {
+    public static var title: LocalizedStringResource = "一键开始上次定位"
+    public static var description = IntentDescription("启动上次选中的坐标，必要时自动刷新系统定位服务。")
+    public static var openAppWhenRun: Bool = true
 
-        return .result(value: systemLocationServicesPrefsURL)
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        let vm = RelocViewModel.shared
+        guard vm.isMFiSignerReady else { throw RelocIntentError.mfiUnavailable }
+        let auth = vm.locationAuthorizationStatus
+        if auth == .denied || auth == .restricted {
+            throw RelocIntentError.locationPermissionDenied
+        }
+        if !vm.snapshot.isRunning { vm.start(mode: .send) }
+        await vm.waitForShortcutAuthReady(timeoutSeconds: 2.5)
+        if let error = vm.snapshot.lastError, !vm.snapshot.isRunning {
+            throw RelocIntentError.sessionFailed(error)
+        }
+        return .result()
     }
 }
 
@@ -230,6 +210,15 @@ public struct RelocAppShortcuts: AppShortcutsProvider {
     public static var shortcutTileColor: ShortcutTileColor { .blue }
 
     public static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: StartCurrentLocationIntent(),
+            phrases: [
+                "用 \(.applicationName) 重复上次定位",
+                "用 \(.applicationName) 一键启动定位",
+            ],
+            shortTitle: "一键开始上次定位",
+            systemImageName: "location.fill"
+        )
         AppShortcut(
             intent: StartFavoriteLocationIntent(),
             phrases: [

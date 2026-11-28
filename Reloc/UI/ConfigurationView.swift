@@ -3,6 +3,7 @@ import UIKit
 
 struct ConfigurationView: View {
     @ObservedObject var viewModel: RelocViewModel
+    @StateObject private var gpsReset = RelocGPSAutoReset.shared
     @Environment(\.openURL) private var openURL
     @State private var copiedPrefsURL = false
 
@@ -88,6 +89,29 @@ struct ConfigurationView: View {
                 }
 
                 Section {
+                    HStack {
+                        Label {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("本机自动定位服务刷新")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(gpsReset.status)
+                                    .font(.caption)
+                                    .foregroundStyle(gpsReset.isPaired ? RelocTheme.emerald : RelocTheme.amber)
+                                    .lineLimit(3)
+                            }
+                        } icon: {
+                            SettingsIconBadge(systemName: "location.circle.fill", color: RelocTheme.accent)
+                        }
+                        Spacer()
+                        if !gpsReset.isPaired {
+                            Button("绑定") {
+                                Task { await gpsReset.connect() }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(gpsReset.isBusy)
+                        }
+                    }
+
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("intent.start_favorite.title"))
@@ -131,38 +155,6 @@ struct ConfigurationView: View {
                         }
                     }
 
-                    Button {
-                        UIPasteboard.general.string = "prefs:root=Privacy&path=LOCATION"
-                        RelocTheme.hapticLight()
-                        copiedPrefsURL = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                            copiedPrefsURL = false
-                        }
-                    } label: {
-                        HStack {
-                            Label {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(L10n.tr("settings.shortcuts.copy_prefs_title"))
-                                        .foregroundStyle(.primary)
-                                    Text("prefs:root=Privacy&path=LOCATION")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                            } icon: {
-                                SettingsIconBadge(systemName: "link", color: .gray)
-                            }
-                            Spacer()
-                            if copiedPrefsURL {
-                                Text(L10n.tr("settings.shortcuts.copied"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(RelocTheme.emerald)
-                            } else {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
                 } header: {
                     Text(L10n.tr("settings.section.shortcuts"))
                 } footer: {
