@@ -37,8 +37,11 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.0.6"
-        CFBundleVersion: "8"
+        CFBundleShortVersionString: "1.0.7"
+        CFBundleVersion: "9"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: Reloc connects to the already authorized iCTRL runner on this iPhone to refresh Location Services.
         LSRequiresIPhoneOS: true
         LSSupportsOpeningDocumentsInPlace: true
         UIFileSharingEnabled: true

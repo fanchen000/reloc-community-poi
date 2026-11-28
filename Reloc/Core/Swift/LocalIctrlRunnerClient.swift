@@ -170,6 +170,11 @@ final class RunnerClient {
         } catch let error as URLError where [.cannotConnectToHost, .networkConnectionLost,
                                              .cannotFindHost, .notConnectedToInternet].contains(error.code) {
             throw Failure.notRunning
+        } catch let error as URLError {
+            // Preserve the exact NSURLSession transport code, especially
+            // -1022 (ATS), so the user can distinguish transport failure
+            // from an absent or unpaired local runner.
+            throw Failure.server("Local iCTRL transport failed (\(error.errorCode))")
         }
     }
 
